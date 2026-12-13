@@ -139,6 +139,17 @@ provides `withInit*` brackets. For Vulkan, `DearImGui.Impl.Vulkan` covers the
 descriptor pool and `ImGui_ImplVulkan_Init` boilerplate, for both render-pass
 and dynamic-rendering targets.
 
+This fork adds one more of them, in the same repository: `dear-imgui-impl-sdl3`
+(see its [README](dear-imgui-impl-sdl3/README.md)) binds the SDL3 platform
+backend (`DearImGui.Impl.SDL3`) and the SDL GPU (`DearImGui.Impl.SDLGPU3`) and
+SDL_Renderer (`DearImGui.Impl.SDLRenderer3`) renderer backends, for
+applications built on [sdl3-hs]. Its `DearImGui.Raw.Impl.*` modules and the
+bridges over the `sdl3` package follow the conventions of the packages above;
+unlike them, its C wrappers are hand-written, and it needs the `sdl3` pkg-config
+module to build.
+
+[sdl3-hs]: https://github.com/klukaszek/sdl3-hs
+
 # Hacking
 
 If you would like to help `dear-imgui`, here's how you can get started.

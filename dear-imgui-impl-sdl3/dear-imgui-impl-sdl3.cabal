@@ -1,0 +1,76 @@
+cabal-version: 2.2
+
+-- This file has been generated from package.yaml by hpack version 0.39.6.
+--
+-- see: https://github.com/sol/hpack
+
+name:           dear-imgui-impl-sdl3
+version:        0.1.0.0
+synopsis:       SDL3 platform and SDL GPU / SDL_Renderer backends for dear-imgui-raw.
+description:    Dear ImGui backends that ship with SDL3, bound over dear-imgui-raw: imgui_impl_sdl3 (platform), imgui_impl_sdlgpu3 (SDL GPU renderer) and imgui_impl_sdlrenderer3 (SDL_Renderer). The backend sources are vendored from Dear ImGui 1.93.0 (docking branch), the version whose core sources dear-imgui-raw bundles, and reached through hand-written C-linkage wrappers.
+category:       GUI
+homepage:       https://github.com/Ecialo/dear-imgui.hs#readme
+bug-reports:    https://github.com/Ecialo/dear-imgui.hs/issues
+author:         Alexander Tortsev
+maintainer:     ecialo@yandex.ru
+copyright:      2026 Alexander Tortsev
+license:        BSD-3-Clause
+license-file:   LICENSE
+build-type:     Simple
+extra-source-files:
+    README.md
+    CHANGELOG.md
+    cbits/dear_imgui_impl_sdl3.h
+    cbits/dear_imgui_impl_sdl3.cpp
+    cbits/imgui_impl_sdl3.h
+    cbits/imgui_impl_sdlrenderer3.h
+    cbits/imgui_impl_sdlgpu3.h
+    cbits/imgui_impl_sdlgpu3_shaders.h
+
+source-repository head
+  type: git
+  location: https://github.com/Ecialo/dear-imgui.hs
+
+flag sdl3
+  description: Bridge modules DearImGui.Impl.* over the sdl3 package's Window, Renderer and GPU handles.
+  manual: True
+  default: True
+
+library
+  exposed-modules:
+      DearImGui.Raw.Impl.SDL3
+      DearImGui.Raw.Impl.SDLRenderer3
+      DearImGui.Raw.Impl.SDLGPU3
+  other-modules:
+      Paths_dear_imgui_impl_sdl3
+  autogen-modules:
+      Paths_dear_imgui_impl_sdl3
+  hs-source-dirs:
+      src
+  default-extensions:
+      LambdaCase
+      PatternSynonyms
+  ghc-options: -Wall
+  cxx-options: -std=c++11
+  include-dirs:
+      cbits
+  cxx-sources:
+      cbits/dear_imgui_impl_sdl3.cpp
+      cbits/imgui_impl_sdl3.cpp
+      cbits/imgui_impl_sdlrenderer3.cpp
+      cbits/imgui_impl_sdlgpu3.cpp
+  pkgconfig-depends:
+      sdl3
+  build-depends:
+      base >=4.16 && <5
+    , dear-imgui-raw ==1.0.*
+  default-language: GHC2021
+  if flag(sdl3)
+    exposed-modules:
+        DearImGui.Impl.SDL3
+        DearImGui.Impl.SDLRenderer3
+        DearImGui.Impl.SDLGPU3
+    hs-source-dirs:
+        src-sdl3
+    build-depends:
+        sdl3

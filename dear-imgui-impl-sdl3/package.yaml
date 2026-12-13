@@ -1,0 +1,64 @@
+name: dear-imgui-impl-sdl3
+version: 0.1.0.0
+synopsis: SDL3 platform and SDL GPU / SDL_Renderer backends for dear-imgui-raw.
+description: "Dear ImGui backends that ship with SDL3, bound over dear-imgui-raw: imgui_impl_sdl3 (platform), imgui_impl_sdlgpu3 (SDL GPU renderer) and imgui_impl_sdlrenderer3 (SDL_Renderer). The backend sources are vendored from Dear ImGui 1.93.0 (docking branch), the version whose core sources dear-imgui-raw bundles, and reached through hand-written C-linkage wrappers."
+category: GUI
+author: Alexander Tortsev
+maintainer: ecialo@yandex.ru
+copyright: 2026 Alexander Tortsev
+license: BSD-3-Clause
+license-file: LICENSE
+github: Ecialo/dear-imgui.hs
+
+extra-source-files:
+  - README.md
+  - CHANGELOG.md
+  - cbits/dear_imgui_impl_sdl3.h
+  - cbits/dear_imgui_impl_sdl3.cpp
+  - cbits/imgui_impl_sdl3.h
+  - cbits/imgui_impl_sdlrenderer3.h
+  - cbits/imgui_impl_sdlgpu3.h
+  - cbits/imgui_impl_sdlgpu3_shaders.h
+
+flags:
+  sdl3:
+    description: Bridge modules DearImGui.Impl.* over the sdl3 package's Window, Renderer and GPU handles.
+    manual: true
+    default: true
+
+library:
+  source-dirs: src
+  default-extensions:
+    - LambdaCase
+    - PatternSynonyms
+  ghc-options: -Wall
+  # The vendored backends and the wrappers see the same imgui.h and
+  # imconfig.h dear-imgui-raw installs, so they agree with the compiled
+  # core on struct layouts and configuration macros.
+  cxx-options: -std=c++11
+  include-dirs: cbits
+  cxx-sources:
+    - cbits/dear_imgui_impl_sdl3.cpp
+    - cbits/imgui_impl_sdl3.cpp
+    - cbits/imgui_impl_sdlrenderer3.cpp
+    - cbits/imgui_impl_sdlgpu3.cpp
+  pkgconfig-depends: sdl3
+  dependencies:
+    - base >=4.16 && <5
+    - dear-imgui-raw ==1.0.*
+  exposed-modules:
+    - DearImGui.Raw.Impl.SDL3
+    - DearImGui.Raw.Impl.SDLRenderer3
+    - DearImGui.Raw.Impl.SDLGPU3
+  when:
+    - condition: flag(sdl3)
+      source-dirs:
+        - src-sdl3
+      exposed-modules:
+        - DearImGui.Impl.SDL3
+        - DearImGui.Impl.SDLRenderer3
+        - DearImGui.Impl.SDLGPU3
+      dependencies:
+        - sdl3
+
+language: GHC2021

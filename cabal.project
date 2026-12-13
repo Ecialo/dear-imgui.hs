@@ -1,4 +1,4 @@
-packages: *.cabal
+packages: *.cabal dear-imgui-impl-sdl3/*.cabal
 
 -- source-repository-package
 --   type: git
