@@ -1,38 +1,27 @@
 {-# LANGUAGE BlockArguments #-}
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE LambdaCase #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
-{-# LANGUAGE NamedFieldPuns #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE PatternSynonyms #-}
-{-# LANGUAGE QuasiQuotes #-}
-{-# LANGUAGE TemplateHaskell #-}
+{-# LANGUAGE OverloadedRecordDot #-}
 
 {-|
 Module: DearImGui.FontAtlas
 
 Font atlas builder, accompanied with lower-level functions.
 
+Since imgui 1.92, specifying glyph ranges is no longer necessary with modern
+backends — glyphs are loaded on demand.
+
 @
 import qualified DearImGui.FontAtlas as FontAtlas
 
 prepareAtlas =
   FontAtlas.rebuild
-    [ FontAtlas.FileTTF "comic-sans-mono.ttf" 13 csOptions csRanges
-    , FontAtlas.Default
+    [ FontAtlas.FromTTF "comic-sans-mono.ttf" (Just 13) (Just csOptions)
+    , FontAtlas.DefaultFont
     ]
   where
     csOptions = mconcat
       [ FontAtlas.fontNo 1
       , FontAtlas.glyphOffset (0, -1)
-      ]
-
-    csRanges = RangeBuilder $ mconcat
-      [ FontAtlas.addText "Hello world"
-      , FontRanges.addChar 'Ꙑ'
-      , FontRanges.addRanges FontRanges.Korean
       ]
 @
 
@@ -40,7 +29,7 @@ prepareAtlas =
 
 module DearImGui.FontAtlas
   ( -- * Main types
-    Raw.Font(..)
+    Font
   , FontSource(..)
     -- * Building atlas
   , rebuild
@@ -53,40 +42,18 @@ module DearImGui.FontAtlas
   , oversampleV
   , pixelSnapH
   , glyphOffset
-  , glyphRanges
+  , glyphExcludeRanges
   , glyphExtraAdvanceX
   , glyphMinAdvanceX
   , glyphMaxAdvanceX
   , mergeMode
-  , fontBuilderFlags
+  , fontLoaderFlags
   , rasterizerMultiply
   , ellipsisChar
 
-    -- ** Configuring ranges
-  , Ranges(..)
-  , RangesBuilderSetup(..)
-  , addChar
-  , addText
-  , addRanges
-  , addRangesRaw
-
-  , pattern Latin
-  , pattern Korean
-  , pattern Japanese
-  , pattern ChineseFull
-  , pattern ChineseSimplifiedCommon
-  , pattern Cyrillic
-  , pattern Thai
-  , pattern Vietnamese
-
     -- * Lower level types and functions
-  -- , Raw.FontConfig(..)
-  -- , Raw.GlyphRanges(..)
-  , build
   , clear
   , setupFont
-  , setupRanges
-  , withRanges
   , withConfig
   , addFontFromFileTTF
   , addFontFromFileTTF_
@@ -94,7 +61,8 @@ module DearImGui.FontAtlas
   where
 
 -- base
-import Data.Bool (bool)
+import Control.Exception (finally)
+import Control.Monad (unless)
 import Data.Maybe (fromMaybe)
 import Foreign
 import Foreign.C
@@ -109,25 +77,20 @@ import Control.Monad.Managed
 import qualified Control.Monad.Managed as Managed
 
 -- unlift
-import UnliftIO (MonadUnliftIO)
-import UnliftIO.Exception (bracket)
+import UnliftIO (MonadUnliftIO(..))
 
 -- dear-imgui
-import DearImGui.Raw.Font (Font(..))
-import qualified DearImGui.Raw.Font as Raw
-import DearImGui.Raw.Font.Config (FontConfig(..))
-import qualified DearImGui.Raw.Font.Config as FontConfig
-import DearImGui.Raw.Font.GlyphRanges (GlyphRanges(..), GlyphRangesBuilder(..))
-import qualified DearImGui.Raw.Font.GlyphRanges as GlyphRanges
-import DearImGui.Internal.Text (Text)
-import qualified DearImGui.Internal.Text as Text
+import DearImGui.Structs (Font, FontConfig, ImFontAtlas, ImVec2(..), ImWchar)
 
-import DearImGui.Structs (ImVec2(..), ImWchar)
+-- dear-imgui-raw
+import qualified DearImGui.Raw.ImFontAtlas as ImFontAtlas
+import qualified DearImGui.Raw.ImFontConfig as ImFontConfig
+import qualified DearImGui.Raw.ImGui as ImGui
 
 -- | Font setup data
 data FontSource
   = DefaultFont
-  | FromTTF FilePath Float (Maybe ConfigSetup) Ranges
+  | FromTTF FilePath (Maybe Float) (Maybe ConfigSetup)
   -- TODO: FromMemory
 
 -- | Font config monoid interface to be used in 'FontSource'.
@@ -145,231 +108,115 @@ instance Semigroup ConfigSetup where
 instance Monoid ConfigSetup where
   mempty = ConfigSetup (const mempty)
 
--- | Glyph ranges settings, from presets to builder configuration.
-data Ranges
-  = RangesRaw GlyphRanges
-  | RangesBuiltin GlyphRanges.Builtin
-  | RangesBuilder RangesBuilderSetup
-
--- | Basic Latin, Extended Latin
-pattern Latin :: Ranges
-pattern Latin = RangesBuiltin GlyphRanges.Latin
-
--- | Default + Korean characters
-pattern Korean :: Ranges
-pattern Korean = RangesBuiltin GlyphRanges.Korean
-
--- | Default + Hiragana, Katakana, Half-Width, Selection of 2999 Ideographs
-pattern Japanese :: Ranges
-pattern Japanese = RangesBuiltin GlyphRanges.Japanese
-
--- | Default + Half-Width + Japanese Hiragana/Katakana + full set of about 21000 CJK Unified Ideographs
-pattern ChineseFull :: Ranges
-pattern ChineseFull = RangesBuiltin GlyphRanges.ChineseFull
-
--- | Default + Half-Width + Japanese Hiragana/Katakana + set of 2500 CJK Unified Ideographs for common simplified Chinese
-pattern ChineseSimplifiedCommon :: Ranges
-pattern ChineseSimplifiedCommon = RangesBuiltin GlyphRanges.ChineseSimplifiedCommon
-
--- | Default + about 400 Cyrillic characters
-pattern Cyrillic :: Ranges
-pattern Cyrillic = RangesBuiltin GlyphRanges.Cyrillic
-
--- | Default + Thai characters
-pattern Thai :: Ranges
-pattern Thai = RangesBuiltin GlyphRanges.Thai
-
--- | Default + Vietnamese characters
-pattern Vietnamese :: Ranges
-pattern Vietnamese = RangesBuiltin GlyphRanges.Vietnamese
-
-
--- | Ranges builder monoid interface to be executed through 'buildRanges'.
---
--- @
--- addRanges FontRanges.DefaultRanges <> addText "Привет"
--- @
-newtype RangesBuilderSetup = RangesBuilderSetup
-  { applyToBuilder :: GlyphRangesBuilder -> IO ()
-  }
-
-instance Semigroup RangesBuilderSetup where
-  RangesBuilderSetup f <> RangesBuilderSetup g =
-    RangesBuilderSetup \fc -> f fc >> g fc
-
-instance Monoid RangesBuilderSetup where
-  mempty = RangesBuilderSetup (const mempty)
-
 -- | Rebuild font atlas with provided configuration
 -- and return corresponding structure of font handles
--- to be used with 'withFont'.
+-- to be used with 'DearImGui.withFont'.
 --
 -- Accepts any 'Traversable' instance, so you are free to use
 -- lists, maps or custom structures.
+{-# INLINE rebuild #-}
 rebuild :: (MonadIO m, Traversable t) => t FontSource -> m (t Font)
 rebuild sources = liftIO $ Managed.with action pure
   where
     action = do
       clear
-      fonts <- traverse setupFont sources
-      build
-      return fonts
+      traverse setupFont sources
 
 -- | Reset font atlas, clearing internal data
---
--- Alias for 'Raw.clearFontAtlas'
+{-# INLINE clear #-}
 clear :: (MonadIO m) => m ()
-clear = Raw.clearFontAtlas
+clear = liftIO do
+  fontAtlas >>= ImFontAtlas.clear
 
--- | Build font atlas
---
--- Alias for 'Raw.buildFontAtlas'
-build :: (MonadIO m) => m ()
-build = Raw.buildFontAtlas
+fontAtlas :: IO (Ptr ImFontAtlas)
+fontAtlas = do
+  io <- ImGui.getIO
+  peek io.fonts
 
 -- | Load a font from TTF file.
 --
--- Specify font path and atlas glyph size.
+-- Specify font path and optionally a size. Pass 'Nothing' to let imgui
+-- pick the size automatically (recommended since 1.92).
 --
--- Use 'Raw.addFontDefault' if you want to retain built-in font too.
---
--- Call 'build' after adding all the fonts,
--- particularly if you're loading them from memory or use custom glyphs.
--- Or stick to `rebuild` function.
---
--- Call backend-specific `CreateFontsTexture` before using 'newFrame'.
+-- Use 'DefaultFont' source if you want to retain built-in font too.
+{-# INLINE addFontFromFileTTF #-}
 addFontFromFileTTF :: MonadIO m
   => FilePath               -- ^ Font file path
-  -> Float                  -- ^ Font size in pixels
-  -> Maybe FontConfig   -- ^ Configuration data
-  -> Maybe GlyphRanges  -- ^ Glyph ranges to use
-  -> m (Maybe Font)     -- ^ Returns font handle, if added successfully
-addFontFromFileTTF font size config ranges = liftIO do
-  res@(Font ptr) <- withCString font \fontPtr ->
-    Raw.addFontFromFileTTF
+  -> Maybe Float            -- ^ Font size in pixels (Nothing = automatic)
+  -> Maybe FontConfig       -- ^ Configuration data
+  -> m (Maybe Font)         -- ^ Returns font handle, if added successfully
+addFontFromFileTTF font size config = liftIO do
+  atlas <- fontAtlas
+  ptr <- withCString font \fontPtr ->
+    ImFontAtlas.addFontFromFileTTF
+      atlas
       fontPtr
-      (CFloat size)
-      (fromMaybe (FontConfig nullPtr) config)
-      (fromMaybe (GlyphRanges nullPtr) ranges)
+      (fromMaybe 0 size)
+      (fromMaybe nullPtr config)
+      nullPtr
   pure $
-    if castPtr ptr == nullPtr
+    if ptr == nullPtr
       then Nothing
-      else Just res
+      else Just ptr
       -- FIXME: turn off asserts, so it would work
 
+{-# INLINE addFontFromFileTTF_ #-}
 addFontFromFileTTF_ :: MonadIO m
-  => FilePath           -- ^ Font file path
-  -> Float              -- ^ Font size in pixels
-  -> m (Maybe Raw.Font) -- ^ Returns font handle, if added successfully
-addFontFromFileTTF_ font size =
-  addFontFromFileTTF font size Nothing Nothing
+  => FilePath       -- ^ Font file path
+  -> m (Maybe Font) -- ^ Returns font handle, if added successfully
+addFontFromFileTTF_ font =
+  addFontFromFileTTF font Nothing Nothing
 
 -- | Load a font with provided configuration, return its handle
--- and defer range builder and config destructors, if needed.
+-- and defer config destructors, if needed.
 setupFont :: (MonadManaged m) => FontSource -> m Font
 setupFont = \case
-  DefaultFont ->
-    Raw.addFontDefault
-  FromTTF path size configSetup ranges -> do
-    glyphRanges' <- setupRanges ranges
+  DefaultFont -> liftIO do
+    atlas <- fontAtlas
+    ImFontAtlas.addFontDefault atlas nullPtr
+  FromTTF path mbSize configSetup -> do
     config <- managed (withConfig configSetup)
-    mFont <- addFontFromFileTTF path size config glyphRanges'
+    mFont <- addFontFromFileTTF path mbSize config
     case mFont of
       Nothing ->
         liftIO . fail $ "Couldn't load font from " <> path
       Just font ->
         pure font
 
--- | Configure glyph ranges with provided configuration, return a handle
--- and defer builder destructors, if needed.
-setupRanges :: (MonadManaged m) => Ranges -> m (Maybe GlyphRanges)
-setupRanges = \case
-  RangesRaw ranges ->
-    pure $ Just ranges
-  RangesBuiltin builtin ->
-    pure $ GlyphRanges.builtinSetup builtin
-  RangesBuilder settings -> do
-    built <- managed $ withRanges settings
-    pure $ Just built
-
--- | Perform glyph ranges build based on provided configuration,
--- and execute a computation with built glyph ranges.
-withRanges :: (MonadUnliftIO m) => RangesBuilderSetup -> (GlyphRanges -> m a) -> m a
-withRanges (RangesBuilderSetup setup) fn =
-  bracket acquire release execute
-  where
-    acquire = do
-      builder <- GlyphRanges.new
-      liftIO $ setup builder
-      rangesVec <- GlyphRanges.buildRangesVector builder
-      return (rangesVec, builder)
-
-    release (rangesVec, builder) = do
-      GlyphRanges.destroyRangesVector rangesVec
-      GlyphRanges.destroy builder
-
-    execute (rangesVec, _) =
-      fn (GlyphRanges.fromRangesVector rangesVec)
-
 -- | Configure font config with provided setup,
 -- and execute a computation with built object.
--- return its handle and list of resource destructors.
+{-# INLINE withConfig #-}
 withConfig :: (MonadUnliftIO m) => Maybe ConfigSetup -> (Maybe FontConfig -> m a) -> m a
 withConfig mSetup action =
   case mSetup of
     Nothing ->
       action Nothing
     Just (ConfigSetup setup) ->
-      bracket acquire (FontConfig.destroy) (action . Just)
-      where
-        acquire = do
-          config <- FontConfig.new
-          liftIO $ setup config
-          return config
+      withRunInIO \run ->
+        ImFontConfig.withDefault \config -> do
+          setup config
+          run (action (Just config)) `finally` freeGlyphExcludeRanges config
 
--- | Single Unicode character
-addChar :: ImWchar -> RangesBuilderSetup
-addChar char =
-  RangesBuilderSetup \builder ->
-    GlyphRanges.addChar builder char
+freeGlyphExcludeRanges :: FontConfig -> IO ()
+freeGlyphExcludeRanges config = do
+  ranges <- peek config.glyphExcludeRanges
+  unless (ranges == nullPtr) (free ranges)
 
--- | UTF-8 string
-addText :: Text -> RangesBuilderSetup
-addText str =
-  RangesBuilderSetup \builder ->
-    Text.withCString str (GlyphRanges.addText builder)
-
--- | Existing ranges (as is)
-addRangesRaw :: GlyphRanges -> RangesBuilderSetup
-addRangesRaw ranges =
-  RangesBuilderSetup \builder ->
-    GlyphRanges.addRanges builder ranges
-
--- | Existing ranges (through settings interface)
-addRanges :: Ranges -> RangesBuilderSetup
-addRanges = \case
-  RangesRaw ranges ->
-    addRangesRaw ranges
-  RangesBuilder settings ->
-    settings
-  RangesBuiltin builtin ->
-    addRangesRaw (GlyphRanges.getBuiltin builtin)
+setField :: Storable a => (FontConfig -> Ptr a) -> (v -> a) -> v -> ConfigSetup
+setField field convert value =
+  ConfigSetup \fc -> poke (field fc) (convert value)
 
 -- | TTF/OTF data ownership taken by the container ImFontAtlas (will delete memory itself).
 --
 -- By default, it is @true@
 fontDataOwnedByAtlas :: Bool -> ConfigSetup
-fontDataOwnedByAtlas value =
-  ConfigSetup \fc ->
-    FontConfig.setFontDataOwnedByAtlas fc (bool 0 1 value)
+fontDataOwnedByAtlas = setField (.fontDataOwnedByAtlas) fromBool
 
 -- | Index of font within TTF/OTF file.
 --
 -- By default, it is @0@
 fontNo :: Int -> ConfigSetup
-fontNo value =
-  ConfigSetup \fc ->
-    FontConfig.setFontNo fc (fromIntegral value)
+fontNo = setField (.fontNo) fromIntegral
 
 -- | Size in pixels for rasterizer
 --
@@ -377,9 +224,7 @@ fontNo value =
 --
 -- Implicitly set by @addFont...@ functions.
 sizePixels :: Float -> ConfigSetup
-sizePixels value =
-  ConfigSetup \fc ->
-    FontConfig.setSizePixels fc (CFloat value)
+sizePixels = setField (.sizePixels) id
 
 -- | Rasterize at higher quality for sub-pixel positioning.
 --
@@ -388,9 +233,7 @@ sizePixels value =
 --
 -- By default, it is @3@
 oversampleH :: Int -> ConfigSetup
-oversampleH value =
-  ConfigSetup \fc ->
-    FontConfig.setOversampleH fc (fromIntegral value)
+oversampleH = setField (.oversampleH) fromIntegral
 
 -- | Rasterize at higher quality for sub-pixel positioning.
 --
@@ -398,9 +241,7 @@ oversampleH value =
 --
 -- By default, it is @1@
 oversampleV :: Int -> ConfigSetup
-oversampleV value =
-  ConfigSetup \fc ->
-    FontConfig.setOversampleV fc (fromIntegral value)
+oversampleV = setField (.oversampleV) fromIntegral
 
 -- | Align every glyph to pixel boundary.
 --
@@ -409,37 +250,35 @@ oversampleV value =
 --
 -- By default, it is @false@
 pixelSnapH :: Bool -> ConfigSetup
-pixelSnapH value =
-  ConfigSetup \fc ->
-    FontConfig.setPixelSnapH fc (bool 0 1 value)
+pixelSnapH = setField (.pixelSnapH) fromBool
 
 -- | Offset all glyphs from this font input.
 --
 -- By default, it is @0, 0@
 glyphOffset :: (Float, Float) -> ConfigSetup
-glyphOffset (x, y) =
-  ConfigSetup \fc ->
-    Foreign.with (ImVec2 x y) (FontConfig.setGlyphOffset fc)
+glyphOffset = setField (.glyphOffset) (uncurry ImVec2)
 
--- | Pointer to a user-provided list of Unicode range.
+-- | Exclude specific Unicode ranges from this font source.
+-- Need in case you might have undesirable overlapping ranges by merging fonts.
+-- See https://github.com/ocornut/imgui/blob/master/docs/FONTS.md#excluding-overlapping-ranges
 --
--- 2 values per range, inclusive. Zero-terminated list.
+-- Example:
 --
--- THE ARRAY DATA NEEDS TO PERSIST AS LONG AS THE FONT IS ALIVE.
---
--- By default, it is @NULL@
-glyphRanges :: GlyphRanges -> ConfigSetup
-glyphRanges value =
-  ConfigSetup \fc ->
-    FontConfig.setGlyphRanges fc value
+-- @
+-- -- Exclude A-Z
+-- glyphExcludeRanges [(fromEnum 'A', fromEnum 'Z')]
+-- @
+glyphExcludeRanges :: [(ImWchar, ImWchar)] -> ConfigSetup
+glyphExcludeRanges pairs =
+  ConfigSetup \fc -> do
+    ptr <- newArray ([x | (start, end) <- pairs, x <- [start, end]] <> [0])
+    poke fc.glyphExcludeRanges ptr
 
 -- | Extra spacing (in pixels) between glyphs.
 --
 -- By default, it is @0@
 glyphExtraAdvanceX :: Float -> ConfigSetup
-glyphExtraAdvanceX x =
-  ConfigSetup \fc ->
-    FontConfig.setGlyphExtraAdvanceX fc (CFloat x)
+glyphExtraAdvanceX = setField (.glyphExtraAdvanceX) id
 
 -- | Minimum AdvanceX for glyphs.
 --
@@ -447,17 +286,13 @@ glyphExtraAdvanceX x =
 --
 -- By default, it is @0@
 glyphMinAdvanceX :: Float -> ConfigSetup
-glyphMinAdvanceX value =
-  ConfigSetup \fc ->
-    FontConfig.setGlyphMinAdvanceX fc (CFloat value)
+glyphMinAdvanceX = setField (.glyphMinAdvanceX) id
 
 -- | Maximum AdvanceX for glyphs.
 --
 -- By default, it is @FLT_MAX@.
 glyphMaxAdvanceX :: Float -> ConfigSetup
-glyphMaxAdvanceX value =
-  ConfigSetup \fc ->
-    FontConfig.setGlyphMaxAdvanceX fc (CFloat value)
+glyphMaxAdvanceX = setField (.glyphMaxAdvanceX) id
 
 -- | Merge into previous ImFont, so you can combine multiple inputs font into one ImFont.
 --
@@ -466,19 +301,15 @@ glyphMaxAdvanceX value =
 --
 -- By default, it is @false@
 mergeMode :: Bool -> ConfigSetup
-mergeMode value =
-  ConfigSetup \fc ->
-    FontConfig.setMergeMode fc (bool 0 1 value)
+mergeMode = setField (.mergeMode) fromBool
 
--- | Settings for custom font GlyphRanges.
+-- | Settings for custom font loader.
 --
--- THIS IS BUILDER IMPLEMENTATION DEPENDENT.
+-- THIS IS LOADER IMPLEMENTATION DEPENDENT.
 --
 -- By default, it is @0@. Leave it so if unsure.
-fontBuilderFlags :: Int -> ConfigSetup
-fontBuilderFlags value =
-  ConfigSetup \fc ->
-    FontConfig.setFontBuilderFlags fc (fromIntegral value)
+fontLoaderFlags :: Int -> ConfigSetup
+fontLoaderFlags = setField (.fontLoaderFlags) fromIntegral
 
 -- | Brighten (>1.0f) or darken (<1.0f) font output.
 --
@@ -486,9 +317,7 @@ fontBuilderFlags value =
 --
 -- By default, it is @1.0f@.
 rasterizerMultiply :: Float -> ConfigSetup
-rasterizerMultiply value =
-  ConfigSetup \fc ->
-    FontConfig.setRasterizerMultiply fc (CFloat value)
+rasterizerMultiply = setField (.rasterizerMultiply) id
 
 -- | Explicitly specify unicode codepoint of ellipsis character.
 --
@@ -496,6 +325,4 @@ rasterizerMultiply value =
 --
 -- By default, it is @-1@
 ellipsisChar :: ImWchar -> ConfigSetup
-ellipsisChar value =
-  ConfigSetup \fc ->
-    FontConfig.setEllipsisChar fc value
+ellipsisChar = setField (.ellipsisChar) id
